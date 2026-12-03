@@ -117,6 +117,8 @@ jobs:
           SMTP_PASSWORD=${{ vars.SMTP_PASSWORD }}
           SMTP_FROM=${{ vars.SMTP_FROM }}
 
+          HEATMAP_ALERT_EMAIL_TO=${{ vars.HEATMAP_ALERT_EMAIL_TO }}
+
           EMAIL_VERIFICATION_EXPIRE_HOURS=${{ vars.EMAIL_VERIFICATION_EXPIRE_HOURS }}
 
           S3_BUCKET_NAME=${{ vars.S3_BUCKET_NAME }}
