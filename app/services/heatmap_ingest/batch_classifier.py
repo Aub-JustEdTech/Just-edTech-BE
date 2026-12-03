@@ -28,7 +28,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -51,6 +51,31 @@ logger = logging.getLogger(__name__)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# OpenAI batch lifecycle states in which the job still occupies the org's
+# enqueued-token budget (and still needs polling).
+IN_FLIGHT_STATUSES: tuple[str, ...] = (
+    "submitted",
+    "validating",
+    "in_progress",
+    "finalizing",
+    "cancelling",
+)
+
+# Batch-level error codes that say nothing about the chunks' content: the
+# platform refused or dropped the batch. Resetting the chunks must NOT spend
+# their retry budget, or an outage dead-letters healthy rows.
+CAPACITY_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "token_limit_exceeded",
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "server_error",
+    }
+)
+
+HIGH_FAILURE_PREFIX = "high_failure_rate"
 
 
 class BatchClassifier:
@@ -119,7 +144,9 @@ class BatchClassifier:
     # 1. Submit
     # ------------------------------------------------------------------
 
-    async def submit_pending_batch(self, db: AsyncSession) -> BatchClassificationJob | None:
+    async def submit_pending_batch(
+        self, db: AsyncSession, max_chunks: int | None = None
+    ) -> BatchClassificationJob | None:
         """
         Pull status='pending' rows, build + upload JSONL, submit to the
         OpenAI Batch API. Returns the new job row, or None if no pending
@@ -129,6 +156,9 @@ class BatchClassifier:
         when LLM_API_PROVIDER=openrouter for the rest of the app. OpenRouter
         has no Batch API; the old inline chat path is intentionally gone so
         the daily cron cannot starve the single ingest worker.
+
+        ``max_chunks`` lowers the per-batch row cap below
+        HEATMAP_INGEST_BATCH_SIZE (used to stay under the in-flight budget).
         """
         # Defaults match settings (500 / 20 MB) — sized for the 2G ingest
         # worker. Larger values OOM the fork child during JSONL build.
@@ -136,6 +166,10 @@ class BatchClassifier:
         max_bytes = int(
             getattr(settings, "HEATMAP_INGEST_BATCH_MAX_BYTES", 20 * 1024 * 1024)
         )
+        if max_chunks is not None:
+            batch_size = min(batch_size, max_chunks)
+        if batch_size <= 0:
+            return None
 
         pending_rows = (
             (
@@ -290,6 +324,9 @@ class BatchClassifier:
                 ) or None
 
         if batch.status in ("failed", "expired", "cancelled"):
+            # Platform-side endings (capacity / outage / 24h expiry) say
+            # nothing about the chunks, so they must not spend retry budget.
+            count_retry = not self._is_platform_failure(batch)
             stranded = (
                 (
                     await db.execute(
@@ -308,7 +345,8 @@ class BatchClassifier:
             reset_count = 0
             dead_lettered = 0
             for row in stranded:
-                row.retry_count += 1
+                if count_retry:
+                    row.retry_count += 1
                 row.batch_id = None
                 if row.retry_count > max_retries:
                     row.status = "dead_letter"
@@ -322,6 +360,7 @@ class BatchClassifier:
                     row.error_message = (
                         f"batch {batch_id} ended {batch.status}; "
                         f"retry {row.retry_count}/{max_retries}"
+                        + ("" if count_retry else " (platform failure, not counted)")
                     )
                     reset_count += 1
             if stranded:
@@ -335,6 +374,119 @@ class BatchClassifier:
         await db.commit()
         logger.info(f"Batch {batch_id} status: {job.status}")
         return job
+
+    @staticmethod
+    def _is_platform_failure(batch: Any) -> bool:
+        """True when a failed/expired batch was the platform's doing.
+
+        Expiry (24h window elapsed) and capacity/outage error codes are not
+        evidence that the chunks are bad. Cancellation and unknown failures
+        keep counting so a genuinely poisonous chunk still dead-letters.
+        """
+        if batch.status == "expired":
+            return True
+        errors = getattr(batch, "errors", None)
+        data = (getattr(errors, "data", None) or []) if errors else []
+        return any(
+            getattr(e, "code", None) in CAPACITY_ERROR_CODES for e in data
+        )
+
+    # ------------------------------------------------------------------
+    # 2b. Guards for the hourly drain
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def inflight_chunk_count(db: AsyncSession) -> int:
+        """Chunks currently occupying OpenAI's enqueued-token budget."""
+        total = (
+            await db.execute(
+                select(func.coalesce(func.sum(BatchClassificationJob.chunk_count), 0))
+                .where(BatchClassificationJob.status.in_(IN_FLIGHT_STATUSES))
+            )
+        ).scalar_one()
+        return int(total or 0)
+
+    @staticmethod
+    async def submission_pause_reason(db: AsyncSession) -> str | None:
+        """Circuit breaker: why submitting should pause, or None to proceed.
+
+        Looks at the most recent *finished* jobs. If the last N of them were
+        all bad, something systemic is wrong (model/params rejected, quota,
+        prompt error) and resubmitting hourly would just burn retries and
+        tokens. Resume by fixing the cause and calling the submit task with
+        force=True; the next good job clears the breaker by itself.
+        """
+        n = int(getattr(settings, "HEATMAP_INGEST_BREAKER_CONSECUTIVE_BAD_JOBS", 2))
+        if n <= 0:
+            return None
+        finished = (
+            (
+                await db.execute(
+                    select(BatchClassificationJob)
+                    .where(
+                        BatchClassificationJob.status.in_(
+                            ["applied", "failed", "expired", "cancelled"]
+                        )
+                    )
+                    .order_by(BatchClassificationJob.submitted_at.desc())
+                    .limit(n)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(finished) < n:
+            return None
+
+        def _bad(job: BatchClassificationJob) -> bool:
+            if job.status != "applied":
+                return True
+            return (job.error_message or "").startswith(HIGH_FAILURE_PREFIX)
+
+        if all(_bad(j) for j in finished):
+            summary = ", ".join(
+                f"{j.batch_id}={j.status}"
+                + (f" ({j.error_message[:80]})" if j.error_message else "")
+                for j in finished
+            )
+            return f"last {n} finished batch jobs were bad: {summary}"
+        return None
+
+    async def requeue_failed(self, db: AsyncSession) -> dict[str, int]:
+        """Give per-chunk 'failed' rows another go (bounded by max retries).
+
+        apply_batch_results leaves request/parse/Qdrant errors at 'failed' and
+        nothing else ever revisited them, so one bad day silently shrank the
+        corpus. This moves them back to 'pending' (retry_count + 1) until
+        HEATMAP_INGEST_MAX_BATCH_RETRIES is reached, then parks them at
+        'dead_letter' where the backlog monitor reports them.
+        """
+        max_retries = int(getattr(settings, "HEATMAP_INGEST_MAX_BATCH_RETRIES", 3))
+        dead = await db.execute(
+            update(PendingClassification)
+            .where(
+                PendingClassification.status == "failed",
+                PendingClassification.retry_count >= max_retries,
+            )
+            .values(status="dead_letter")
+        )
+        requeued = await db.execute(
+            update(PendingClassification)
+            .where(PendingClassification.status == "failed")
+            .values(
+                status="pending",
+                batch_id=None,
+                retry_count=PendingClassification.retry_count + 1,
+            )
+        )
+        await db.commit()
+        result = {
+            "requeued": int(requeued.rowcount or 0),
+            "dead_lettered": int(dead.rowcount or 0),
+        }
+        if result["requeued"] or result["dead_lettered"]:
+            logger.info("requeue_failed: %s", result)
+        return result
 
     # ------------------------------------------------------------------
     # 3. Apply results
@@ -382,6 +534,11 @@ class BatchClassifier:
         }
         if not pending_rows:
             logger.warning(f"No pending rows found for batch {batch_id}; nothing to apply.")
+            # Mark the job done, otherwise the poller (which also retries
+            # completed-but-unapplied jobs) would revisit it every 15 min.
+            job.status = "applied"
+            job.applied_at = _utcnow()
+            await db.commit()
             return {"applied": 0, "skipped": 0, "failed": 0}
 
         # Group results by document for aggregate upsert efficiency.
@@ -481,6 +638,11 @@ class BatchClassifier:
                 seen_custom_ids.add(custom_id)
             pending = pending_rows.get(custom_id)
             if pending is None:
+                stats["skipped"] += 1
+                continue
+            if pending.status != "submitted":
+                # Already applied/failed by an earlier (partially committed)
+                # attempt at this same batch; re-applying would double count.
                 stats["skipped"] += 1
                 continue
 
@@ -640,6 +802,23 @@ class BatchClassifier:
             job.output_jsonl_s3_key = output_s3_key
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Failed to mirror batch output to S3: {exc}")
+        total_results = stats["applied"] + stats["failed"]
+        if (
+            total_results
+            >= int(getattr(settings, "HEATMAP_INGEST_BREAKER_MIN_REQUESTS", 20))
+            and stats["failed"] / total_results
+            >= float(getattr(settings, "HEATMAP_INGEST_BREAKER_FAILURE_RATIO", 0.5))
+        ):
+            job.error_message = (
+                f"{HIGH_FAILURE_PREFIX}: {stats['failed']}/{total_results} failed"
+            )
+            logger.error(
+                "Batch %s applied with %s/%s failed requests; submission "
+                "circuit breaker may trip.",
+                batch_id,
+                stats["failed"],
+                total_results,
+            )
         job.status = "applied"
         job.applied_at = _utcnow()
 

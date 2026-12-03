@@ -164,6 +164,34 @@ class Settings(BaseSettings):
     # 'dead_letter' instead, so a batch that keeps failing for a content
     # reason (not a transient bug) doesn't retry forever.
     HEATMAP_INGEST_MAX_BATCH_RETRIES: int = 3
+    # --- Hourly drain (submit_pending_batch_classification) ---------------
+    # The submit cron runs hourly and may submit several batches per run, each
+    # still capped by HEATMAP_INGEST_BATCH_SIZE / _MAX_BYTES (so the 2G worker
+    # never holds more than one batch in memory). 4 x 500 = 2,000 chunks/run.
+    HEATMAP_INGEST_MAX_BATCHES_PER_RUN: int = 4
+    # Ceiling on chunks that may be 'in flight' (submitted, not yet completed)
+    # across all batch jobs. OpenAI's enqueued-token limit for gpt-6-luna is
+    # 40M at Tier 3 and a chunk request is ~8-9k tokens, so ~4,300 chunks is
+    # the hard limit; 3,000 leaves headroom for chunk-size variance.
+    HEATMAP_INGEST_MAX_INFLIGHT_CHUNKS: int = 3000
+    # Stop submitting more batches in one run once the worker process RSS
+    # exceeds this (MB). Guard against SIGKILL on the 2G celery-ingest
+    # container. 0 disables the check.
+    HEATMAP_INGEST_SUBMIT_MAX_RSS_MB: int = 1200
+    # Circuit breaker: pause submits after this many consecutive finished
+    # jobs that were "bad" (failed/expired/cancelled, or applied with a
+    # failure ratio >= HEATMAP_INGEST_BREAKER_FAILURE_RATIO over at least
+    # HEATMAP_INGEST_BREAKER_MIN_REQUESTS requests). Resume with
+    # `submit_pending_batch_classification(force=True)` once fixed.
+    HEATMAP_INGEST_BREAKER_CONSECUTIVE_BAD_JOBS: int = 2
+    HEATMAP_INGEST_BREAKER_FAILURE_RATIO: float = 0.5
+    HEATMAP_INGEST_BREAKER_MIN_REQUESTS: int = 20
+    # --- Backlog health alert (monitor_classification_backlog) ------------
+    # Recipient for the daily unhealthy-backlog email. Unset = log only.
+    # Sending uses the SMTP_* settings (app/utils/email.py).
+    HEATMAP_ALERT_EMAIL_TO: str | None = None
+    HEATMAP_ALERT_PENDING_THRESHOLD: int = 2000
+    HEATMAP_ALERT_OLDEST_PENDING_HOURS: int = 36
     # apply_batch_results commits progress every N processed chunks instead
     # of once at the very end. Without this, a single failure late in a
     # large batch (e.g. one bad heatmap_aggregate row) rolls back every

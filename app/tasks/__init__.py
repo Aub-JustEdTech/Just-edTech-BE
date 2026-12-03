@@ -11,6 +11,7 @@
 # Heatmap batch classification tasks (default queue)
 from app.tasks.batch_classification_tasks import (  # noqa: F401
     apply_batch_results_task,
+    monitor_classification_backlog_task,
     poll_batch_classification_task,
     submit_pending_batch_classification_task,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "submit_pending_batch_classification_task",
     "poll_batch_classification_task",
     "apply_batch_results_task",
+    "monitor_classification_backlog_task",
     # Heatmap reconciliation
     "reconcile_heatmap_aggregate_task",
     # Stuck-document reconciliation
