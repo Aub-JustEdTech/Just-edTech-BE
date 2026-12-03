@@ -82,11 +82,14 @@ celery_app.conf.update(
     #              23:00–01:59 so the sweep hour is clear)
     #   03:30  reconcile-heatmap-aggregate (celery queue; catches
     #              drift from yesterday's apply / failed set_payload)
-    #   05:00  submit-pending-batch-classification (celery queue;
-    #              OpenAI Batch API only — after overnight drain waves
-    #              at 02:30 / 03:30 / 04:30 have enqueued pending rows)
+    #   :10 hourly  submit-pending-batch-classification (celery queue;
+    #              OpenAI Batch API only — drains pending rows in up to
+    #              HEATMAP_INGEST_MAX_BATCHES_PER_RUN bounded batches so
+    #              intake can never outrun a once-a-day, 500-chunk submit)
     #   */15   poll-batch-classification   (celery queue; apply when
     #              OpenAI Batch completes — often hours later)
+    #   07:15  monitor-classification-backlog (celery queue; emails
+    #              HEATMAP_ALERT_EMAIL_TO only when the backlog is unhealthy)
     #
     # Classification submit/poll always use OPENAI_API_KEY + OpenAI
     # Files/Batches, even when LLM_API_PROVIDER=openrouter for chat.
@@ -132,18 +135,25 @@ celery_app.conf.update(
             "options": {"expires": 2 * 3600},
         },
         # Pull pending_classifications → OpenAI Batch API (OPENAI_API_KEY).
-        # Chunks ingested during the day sit pending until this tick;
-        # OpenAI Batch is async (hours), so poll below applies when ready.
+        # Hourly, several bounded batches per run, gated by the in-flight
+        # token budget, a worker-RSS ceiling and a failure circuit breaker.
+        # OpenAI Batch is async (minutes–hours), so poll below applies it.
         "submit-pending-batch-classification": {
             "task": "submit_pending_batch_classification",
-            "schedule": crontab(hour=5, minute=0),  # Daily at 5:00 AM UTC
-            "options": {"expires": 3600},
+            "schedule": crontab(minute=10),  # Hourly at :10 UTC
+            "options": {"expires": 3000},
         },
         # Apply completed OpenAI Batch jobs → Qdrant + heatmap_aggregate.
         "poll-batch-classification": {
             "task": "poll_batch_classification",
             "schedule": crontab(minute="*/15"),  # Every 15 minutes
             "options": {"expires": 900},
+        },
+        # Daily backlog health check; emails only when unhealthy.
+        "monitor-classification-backlog": {
+            "task": "monitor_classification_backlog",
+            "schedule": crontab(hour=7, minute=15),  # Daily at 7:15 AM UTC
+            "options": {"expires": 3600},
         },
         # Hourly reconciliation: re-enqueue documents stuck at PROCESSING or
         # PENDING past the staleness threshold. Catches the silent orphan

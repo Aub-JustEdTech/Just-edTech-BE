@@ -1,29 +1,51 @@
 """
 Celery tasks for OpenAI Batch API chunk classification.
 
-Two scheduled tasks:
-  - submit_pending_batch_classification: daily at 5 AM UTC. Pulls
-    status='pending' rows from pending_classifications, builds a JSONL,
-    uploads it to OpenAI's Batch API (OPENAI_API_KEY only — never
-    OpenRouter), and flips rows to 'submitted'.
-  - poll_batch_classification: every 15 minutes. For every batch job in
-    'submitted' or 'in_progress' state, refreshes status from OpenAI and,
-    if completed, applies the results (writes to Qdrant + heatmap_aggregate).
+Three scheduled tasks:
+  - submit_pending_batch_classification: HOURLY. Drains status='pending'
+    rows from pending_classifications in up to
+    HEATMAP_INGEST_MAX_BATCHES_PER_RUN batches (each capped at
+    HEATMAP_INGEST_BATCH_SIZE chunks / _MAX_BYTES so the 2G worker never
+    holds more than one batch in memory), uploads each to OpenAI's Batch API
+    (OPENAI_API_KEY only — never OpenRouter), and flips rows to 'submitted'.
+    Guards: in-flight chunk ceiling (OpenAI enqueued-token limit), worker RSS
+    ceiling, and a circuit breaker after consecutive bad jobs.
+  - poll_batch_classification: every 15 minutes. For every in-flight batch
+    job — and every 'completed' job whose results were never applied —
+    refreshes status from OpenAI and applies the results (writes to Qdrant +
+    heatmap_aggregate).
+  - monitor_classification_backlog: daily. Logs backlog health and emails
+    HEATMAP_ALERT_EMAIL_TO when it is unhealthy.
 
 These run on the default queue (not the scraping or documents queues) so
 they don't compete with the heavy ingest path.
 """
 
+import gc
 import logging
 
 from sqlalchemy import select
 
 from app.celery_app import celery_app
+from app.core.config import settings
 from app.db.connector import AsyncSessionLocal
 from app.models.batch_classification_job import BatchClassificationJob
+from app.services.heatmap_ingest.batch_classifier import IN_FLIGHT_STATUSES
 from app.tasks.loop_utils import get_event_loop
 
 logger = logging.getLogger(__name__)
+
+
+def _current_rss_mb() -> float | None:
+    """Resident set size of this process in MB (Linux), else None."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 @celery_app.task(
@@ -31,16 +53,17 @@ logger = logging.getLogger(__name__)
     bind=True,
     max_retries=1,
 )
-def submit_pending_batch_classification_task(self) -> dict:
+def submit_pending_batch_classification_task(self, force: bool = False) -> dict:
     """
-    Submit any pending chunk classifications to OpenAI's Batch API.
+    Submit pending chunk classifications to OpenAI's Batch API.
 
-    Scheduled daily at 5 AM UTC. Can also be triggered manually for a
+    Scheduled hourly. ``force=True`` bypasses the circuit breaker (use after
+    fixing whatever tripped it). Can also be triggered manually for a
     backfill (see scripts/backfill/run_heatmap_backfill.py).
     """
     loop = get_event_loop()
     try:
-        result = loop.run_until_complete(_submit_pending_batch_async())
+        result = loop.run_until_complete(_submit_pending_batch_async(force=force))
         logger.info(f"submit_pending_batch_classification: {result}")
         return result
     except Exception as exc:
@@ -51,19 +74,68 @@ def submit_pending_batch_classification_task(self) -> dict:
         raise self.retry(exc=exc, countdown=300) from exc
 
 
-async def _submit_pending_batch_async() -> dict:
+async def _submit_pending_batch_async(force: bool = False) -> dict:
+    """Drain pending rows in several bounded batches.
+
+    Memory: every batch uses its own session and is released (gc) before the
+    next one is built, so peak usage is one batch (<= BATCH_SIZE rows /
+    BATCH_MAX_BYTES) no matter how many batches run. The loop also stops if
+    the worker RSS is already high.
+    """
     from app.services.heatmap_ingest.batch_classifier import BatchClassifier
 
+    max_batches = max(1, int(settings.HEATMAP_INGEST_MAX_BATCHES_PER_RUN))
+    inflight_cap = int(settings.HEATMAP_INGEST_MAX_INFLIGHT_CHUNKS)
+    rss_cap = int(settings.HEATMAP_INGEST_SUBMIT_MAX_RSS_MB)
+
+    classifier = BatchClassifier()
+    batches: list[dict] = []
+    stop_reason = "max batches per run reached"
+
     async with AsyncSessionLocal() as db:
-        classifier = BatchClassifier()
-        job = await classifier.submit_pending_batch(db)
-        if job is None:
-            return {"submitted": False, "reason": "no pending chunks"}
-        return {
-            "submitted": True,
-            "batch_id": job.batch_id,
-            "chunk_count": job.chunk_count,
-        }
+        if not force:
+            paused = await classifier.submission_pause_reason(db)
+            if paused:
+                logger.error(
+                    "Batch classification submission PAUSED by circuit "
+                    "breaker: %s. Fix the cause, then run the task with "
+                    "force=true to resume.",
+                    paused,
+                )
+                return {"submitted": False, "paused": paused}
+        # Retry per-chunk failures from earlier batches before building new ones.
+        requeue = await classifier.requeue_failed(db)
+
+    for _ in range(max_batches):
+        rss = _current_rss_mb()
+        if rss_cap and rss is not None and rss > rss_cap:
+            stop_reason = f"worker RSS {rss:.0f} MB > {rss_cap} MB"
+            break
+
+        async with AsyncSessionLocal() as db:
+            room = inflight_cap - await classifier.inflight_chunk_count(db)
+            if room <= 0:
+                stop_reason = f"in-flight ceiling {inflight_cap} chunks reached"
+                break
+            job = await classifier.submit_pending_batch(db, max_chunks=room)
+            if job is None:
+                stop_reason = "no pending chunks"
+                break
+            batches.append({"batch_id": job.batch_id, "chunk_count": job.chunk_count})
+        gc.collect()
+
+    logger.info(
+        "submit_pending_batch_classification: %d batch(es), stop=%s",
+        len(batches),
+        stop_reason,
+    )
+    return {
+        "submitted": bool(batches),
+        "batches": batches,
+        "chunk_count": sum(b["chunk_count"] for b in batches),
+        "stop_reason": stop_reason,
+        "requeue": requeue,
+    }
 
 
 @celery_app.task(
@@ -75,9 +147,10 @@ def poll_batch_classification_task(self) -> dict:
     """
     Poll all in-flight batch jobs and apply results for any that completed.
 
-    Scheduled every 15 minutes. A job is 'in-flight' if its status is
-    'submitted' or 'in_progress' (the OpenAI Batch API lifecycle states
-    before completion/failure/expiry).
+    Scheduled every 15 minutes. A job is 'in-flight' while OpenAI is still
+    working on it. A job left at 'completed' (OpenAI finished but applying
+    results failed, e.g. Qdrant was down) is also revisited — nothing else
+    would ever apply it, stranding its rows at 'submitted'.
     """
     loop = get_event_loop()
     try:
@@ -102,7 +175,7 @@ async def _poll_batches_async() -> dict:
             await db.execute(
                 select(BatchClassificationJob).where(
                     BatchClassificationJob.status.in_(
-                        ["submitted", "in_progress", "validating", "finalizing"]
+                        [*IN_FLIGHT_STATUSES, "completed"]
                     )
                 )
             )
@@ -169,3 +242,27 @@ async def _apply_batch_async(batch_id: str) -> dict:
     async with AsyncSessionLocal() as db:
         classifier = BatchClassifier()
         return await classifier.apply_batch_results(db, batch_id)
+
+
+@celery_app.task(name="monitor_classification_backlog", bind=True, max_retries=0)
+def monitor_classification_backlog_task(self) -> dict:
+    """Log backlog health and email HEATMAP_ALERT_EMAIL_TO when unhealthy."""
+    loop = get_event_loop()
+    return loop.run_until_complete(_monitor_backlog_async())
+
+
+async def _monitor_backlog_async() -> dict:
+    from app.services.heatmap_ingest.backlog_monitor import (
+        collect_backlog_health,
+        send_backlog_alert,
+    )
+
+    async with AsyncSessionLocal() as db:
+        health = await collect_backlog_health(db)
+
+    if health["problems"]:
+        logger.error("classification backlog UNHEALTHY: %s", health)
+        health["alert_sent"] = send_backlog_alert(health)
+    else:
+        logger.info("classification backlog healthy: %s", health)
+    return health
